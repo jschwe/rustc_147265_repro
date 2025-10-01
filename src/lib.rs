@@ -2,18 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::fmt::Display;
 use std::hint::black_box;
 use std::sync::Arc;
-use serde::de::VariantAccess;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-
-/// A GenericSender that sends messages to a [GenericReceiver].
-///
-/// The sender supports sending messages cross-process, if servo is run in multiprocess mode.
-#[derive(Serialize, Deserialize)]
-pub struct GenericSender<T: Serialize>(GenericSenderVariants<T>);
+use serde::{Deserialize, Serialize};
 
 struct MySender<T> {
     inner: Arc<T>,
@@ -35,10 +26,6 @@ impl<T> MySender<T> {
     }
 }
 
-/// The actual GenericSender variant.
-///
-/// This enum is private, so that outside code can't construct a GenericSender itself.
-/// This ensures that users can't construct a crossbeam variant in multiprocess mode.
 #[derive(Serialize, Deserialize)]
 enum GenericSenderVariants<T: Serialize> {
     #[serde(with = "serde_crossbeam_sender")]
@@ -46,10 +33,9 @@ enum GenericSenderVariants<T: Serialize> {
 }
 
 mod serde_crossbeam_sender {
-    use std::hint::black_box;
     use std::ptr;
 
-    use serde::de::{Error, Unexpected, VariantAccess};
+    use serde::de::{Error, Unexpected};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use crate::MySender;
 
@@ -84,7 +70,7 @@ mod serde_crossbeam_sender {
             ));
         } else if align != 0 {
             eprintln!(
-                "{addr:x} - should be aligned to {} - expr: {}",
+                "{addr:X} - should be aligned to {} - expr: {}",
                 align_of::<T>(),
                 align
             );
@@ -111,49 +97,40 @@ mod serde_crossbeam_sender {
     }
 }
 
-impl<T> Clone for GenericSender<T>
-where
-    T: Serialize,
-{
-    fn clone(&self) -> Self {
-        match self.0 {
-            GenericSenderVariants::Crossbeam(ref chan) => {
-                GenericSender(GenericSenderVariants::Crossbeam(chan.clone()))
-            },
-        }
-    }
-}
-
-impl<T: Serialize> GenericSender<T> {
-    #[inline]
-    pub fn send(&self, msg: T) -> Result<(), ()> {
-        match &self.0 {
-            GenericSenderVariants::Crossbeam(sender) => {
-                sender.send(msg)
-            },
-        }
-    }
-}
-
 #[cfg(test)]
 mod single_process_channel_tests {
     use std::sync::Arc;
-    use bincode::Options;
 
-    use crate::{GenericSender, GenericSenderVariants, MySender};
+    use crate::{GenericSenderVariants, MySender};
 
     #[test]
     fn serialize_roundtrip_bincode() {
-        let generic_sender = MySender {
-           inner: Arc::new(42),
+        let generic_sender: MySender<u64> = MySender {
+           inner: Arc::new(42_u64),
         };
         let generic_sender = GenericSenderVariants::Crossbeam(generic_sender);
         let mut data = Vec::with_capacity(1024);
         bincode::serialize_into(&mut data, &generic_sender).expect("Serialization failed");
         eprintln!("Serialized: {data:?}",);
 
-        let reconstructed: GenericSender<u64> =
+        let reconstructed: GenericSenderVariants<u64> =
             bincode::deserialize(&data).expect("Deserialization failed");
-        reconstructed.send(42).unwrap();
+
+        let GenericSenderVariants::Crossbeam(chan) = reconstructed;
+        chan.send(42_u64).unwrap();
     }
+
+    // #[test]
+    // fn serialize_roundtrip_bincode2() {
+    //     let generic_sender = MySender {
+    //         inner: Arc::new(42),
+    //     };
+    //     let generic_sender = GenericSenderVariants::Crossbeam(generic_sender);
+    //     let config = bincode::config::standard().with_fixed_int_encoding();
+    //     let data = bincode::serde::encode_to_vec(&generic_sender, config.clone()).unwrap();
+    //     eprintln!("Serialized: {data:?} - len: {}", data.len());
+    //
+    //     let (reconstructed, _len): (GenericSender<u64>, _) = bincode::serde::decode_from_slice(&data, config).unwrap();
+    //     reconstructed.send(42).unwrap();
+    // }
 }
