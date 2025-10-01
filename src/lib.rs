@@ -19,9 +19,8 @@ pub struct GenericSender<T: Serialize>(GenericSenderVariants<T>);
 /// This ensures that users can't construct a crossbeam variant in multiprocess mode.
 #[derive(Serialize, Deserialize)]
 enum GenericSenderVariants<T: Serialize> {
-    Ipc(ipc_channel::ipc::IpcSender<T>),
     #[serde(with = "serde_crossbeam_sender")]
-    Crossbeam(crossbeam_channel::Sender<Result<T, ipc_channel::Error>>),
+    Crossbeam(crossbeam_channel::Sender<Result<T, ()>>),
 }
 
 mod serde_crossbeam_sender {
@@ -31,7 +30,7 @@ mod serde_crossbeam_sender {
     use serde::de::{Error, Unexpected, VariantAccess};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    type CrossbeamResultSender<T> = crossbeam_channel::Sender<Result<T, ipc_channel::Error>>;
+    type CrossbeamResultSender<T> = crossbeam_channel::Sender<Result<T, ()>>;
 
     pub fn serialize<S, T>(sender: &CrossbeamResultSender<T>, s: S) -> Result<S::Ok, S::Error>
     where
@@ -49,9 +48,11 @@ mod serde_crossbeam_sender {
     pub fn deserialize<'de, D, T>(d: D) -> Result<CrossbeamResultSender<T>, D::Error>
     where
         D: Deserializer<'de>,
-        T: Serialize + Deserialize<'de>,
+        T: Serialize
     {
         let addr: usize = u64::deserialize(d)?.try_into().unwrap();
+        // let addr = black_box(addr);
+        // println!("Deserialized addr is {:X}", addr);
         let align = addr % align_of::<T>();
         if addr == 0 {
             return Err(D::Error::invalid_value(
@@ -93,9 +94,6 @@ where
 {
     fn clone(&self) -> Self {
         match self.0 {
-            GenericSenderVariants::Ipc(ref chan) => {
-                GenericSender(GenericSenderVariants::Ipc(chan.clone()))
-            },
             GenericSenderVariants::Crossbeam(ref chan) => {
                 GenericSender(GenericSenderVariants::Crossbeam(chan.clone()))
             },
@@ -107,9 +105,6 @@ impl<T: Serialize> GenericSender<T> {
     #[inline]
     pub fn send(&self, msg: T) -> Result<(), ()> {
         match &self.0 {
-            GenericSenderVariants::Ipc(sender) => sender
-                .send(msg)
-                .map_err(|e| ()),
             GenericSenderVariants::Crossbeam(sender) => {
                 sender.send(Ok(msg)).map_err(|_| ())
             },
@@ -122,7 +117,7 @@ impl<T: Serialize> GenericSender<T> {
 /// Private helper function to create a crossbeam based channel.
 ///
 /// Do NOT make this function public!
-fn new_generic_channel_crossbeam<T>() -> (GenericSender<T>, crossbeam_channel::Receiver<Result<T, ipc_channel::Error>>)
+fn new_generic_channel_crossbeam<T>() -> (GenericSender<T>, crossbeam_channel::Receiver<Result<T, ()>>)
 where
     T: Serialize + for<'de> serde::Deserialize<'de>,
 {
