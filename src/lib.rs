@@ -39,9 +39,7 @@ mod serde_crossbeam_sender {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use crate::MySender;
 
-    type CrossbeamResultSender<T> = MySender<T>;
-
-    pub fn serialize<S, T>(sender: &CrossbeamResultSender<T>, s: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S, T>(sender: &MySender<T>, s: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
         T: Serialize,
@@ -54,7 +52,7 @@ mod serde_crossbeam_sender {
         s.serialize_u64(sender_clone_addr as u64)
     }
 
-    pub fn deserialize<'de, D, T>(d: D) -> Result<CrossbeamResultSender<T>, D::Error>
+    pub fn deserialize<'de, D, T>(d: D) -> Result<MySender<T>, D::Error>
     where
         D: Deserializer<'de>,
         T: Serialize
@@ -86,7 +84,7 @@ mod serde_crossbeam_sender {
             align_of::<T>()
         );
         assert_ne!(addr, 0);
-        let ptr: *mut CrossbeamResultSender<T> = ptr::with_exposed_provenance_mut(addr);
+        let ptr: *mut MySender<T> = ptr::with_exposed_provenance_mut(addr);
         assert!(!ptr.is_null());
         assert!(ptr.is_aligned());
         // SAFETY: We know we are in the same address space as the sender, so we can safely
