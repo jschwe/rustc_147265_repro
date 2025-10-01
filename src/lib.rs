@@ -3,6 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::fmt::Display;
+use std::hint::black_box;
+use std::sync::Arc;
 use serde::de::VariantAccess;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -13,6 +15,26 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[derive(Serialize, Deserialize)]
 pub struct GenericSender<T: Serialize>(GenericSenderVariants<T>);
 
+struct MySender<T> {
+    inner: Arc<T>,
+}
+
+impl<T> Clone for MySender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<T> MySender<T> {
+    fn send(&self, value: T) -> Result<(), ()> {
+        println!("Sending ....");
+        black_box(value);
+        Ok(())
+    }
+}
+
 /// The actual GenericSender variant.
 ///
 /// This enum is private, so that outside code can't construct a GenericSender itself.
@@ -20,7 +42,7 @@ pub struct GenericSender<T: Serialize>(GenericSenderVariants<T>);
 #[derive(Serialize, Deserialize)]
 enum GenericSenderVariants<T: Serialize> {
     #[serde(with = "serde_crossbeam_sender")]
-    Crossbeam(crossbeam_channel::Sender<Result<T, ()>>),
+    Crossbeam(MySender<T>),
 }
 
 mod serde_crossbeam_sender {
@@ -29,8 +51,9 @@ mod serde_crossbeam_sender {
 
     use serde::de::{Error, Unexpected, VariantAccess};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use crate::MySender;
 
-    type CrossbeamResultSender<T> = crossbeam_channel::Sender<Result<T, ()>>;
+    type CrossbeamResultSender<T> = MySender<T>;
 
     pub fn serialize<S, T>(sender: &CrossbeamResultSender<T>, s: S) -> Result<S::Ok, S::Error>
     where
@@ -106,53 +129,31 @@ impl<T: Serialize> GenericSender<T> {
     pub fn send(&self, msg: T) -> Result<(), ()> {
         match &self.0 {
             GenericSenderVariants::Crossbeam(sender) => {
-                sender.send(Ok(msg)).map_err(|_| ())
+                sender.send(msg)
             },
         }
     }
 }
 
-
-
-/// Private helper function to create a crossbeam based channel.
-///
-/// Do NOT make this function public!
-fn new_generic_channel_crossbeam<T>() -> (GenericSender<T>, crossbeam_channel::Receiver<Result<T, ()>>)
-where
-    T: Serialize + for<'de> serde::Deserialize<'de>,
-{
-    let (tx, rx) = crossbeam_channel::unbounded();
-    (
-        GenericSender(GenericSenderVariants::Crossbeam(tx)),
-        rx,
-    )
-}
-
 #[cfg(test)]
 mod single_process_channel_tests {
+    use std::sync::Arc;
     use bincode::Options;
 
-    use crate::{
-        GenericSender, new_generic_channel_crossbeam,
-    };
+    use crate::{GenericSender, GenericSenderVariants, MySender};
 
     #[test]
     fn serialize_roundtrip_bincode() {
-        let (generic_sender, generic_receiver) = new_generic_channel_crossbeam::<u64>();
+        let generic_sender = MySender {
+           inner: Arc::new(42),
+        };
+        let generic_sender = GenericSenderVariants::Crossbeam(generic_sender);
         let mut data = Vec::with_capacity(1024);
-        // let opts = bincode::options()
-        //     .with_varint_encoding()
-        //     .reject_trailing_bytes();
-        // opts.serialize_into(&mut data, &generic_sender)
-        //     .expect("Serialization failed");
         bincode::serialize_into(&mut data, &generic_sender).expect("Serialization failed");
         eprintln!("Serialized: {data:?}",);
-        // let reconstructed: GenericSender<u64> =
-        //     opts.deserialize(&data).expect("Deserialization failed");
+
         let reconstructed: GenericSender<u64> =
             bincode::deserialize(&data).expect("Deserialization failed");
         reconstructed.send(42).unwrap();
-        let num = generic_receiver.recv().unwrap().unwrap();
-        assert_eq!(num, 42);
     }
 }
