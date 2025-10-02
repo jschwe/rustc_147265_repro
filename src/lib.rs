@@ -1,12 +1,12 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use std::{fmt, ptr};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::hint::black_box;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde::de::Error;
+use std::{fmt, ptr};
 
 struct MySender<T> {
     inner: Arc<T>,
@@ -20,7 +20,10 @@ impl<T> Clone for MySender<T> {
     }
 }
 
-impl<T> MySender<T> {
+impl<T> MySender<T>
+where
+    T: Serialize,
+{
     fn send(&self, value: T) -> Result<(), ()> {
         println!("Sending ....");
         black_box(value);
@@ -29,11 +32,12 @@ impl<T> MySender<T> {
 }
 
 impl<T> Serialize for MySender<T>
-where T: Serialize
+where
+    T: Serialize,
 {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: Serializer
+        S: Serializer,
     {
         // We know everything is in one address-space, so we can "serialize" the sender by
         // sending a leaked Box pointer.
@@ -55,23 +59,54 @@ impl<'de, T: Serialize + Deserialize<'de>> serde::de::Visitor<'de> for MySenderV
         formatter.write_str("a MySender")
     }
 
+    // ---------
+    // Variant 2: deserialize usize: Testcase passes
+    // ---------
+
     fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_u64(self)
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-    where
-        E: Error,
-    {
-        let addr = v as usize;
+        // Newtype structs transparently serialize to the inner type.
+        let addr = usize::deserialize(deserializer)?;
+        let is_aligned = addr % align_of::<Self::Value>() == 0;
+        // Adding these checks here, adds branches, which causes the UB to manifest more
+        // visibly. We can also remove / comment the checks here, and the Box::from_raw will fail.
+        if addr == 0 {
+            return Err(D::Error::custom("address is zero"));
+        } else if !is_aligned {
+            // Result: "addr 103791B10 is not aligned to 8. is_aligned: true"
+            // The above line is only possible if we have UB (and the condition check is optimized away).
+            let msg = format!("addr {addr:X} is not aligned to {}. is_aligned: {is_aligned}", align_of::<Self::Value>());
+            return Err(D::Error::custom(msg));
+        }
         let ptr: *mut Self::Value = ptr::with_exposed_provenance_mut(addr);
         assert!(!ptr.is_null());
         let reconstructed = unsafe { Box::from_raw(ptr) };
         Ok(*reconstructed)
     }
+
+    // ---------
+    // Variant 2: deserialize u64 and cast to usize: Testcase passes
+    // ---------
+
+    // fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    // where
+    //     D: Deserializer<'de>,
+    // {
+    //     deserializer.deserialize_u64(self)
+    // }
+    //
+    // fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+    // where
+    //     E: Error,
+    // {
+    //     let addr = v as usize;
+    //     let ptr: *mut Self::Value = ptr::with_exposed_provenance_mut(addr);
+    //     assert!(!ptr.is_null());
+    //     let reconstructed = unsafe { Box::from_raw(ptr) };
+    //     Ok(*reconstructed)
+    // }
 }
 
 impl<'a, T: Serialize + Deserialize<'a>> Deserialize<'a> for MySender<T> {
@@ -79,7 +114,12 @@ impl<'a, T: Serialize + Deserialize<'a>> Deserialize<'a> for MySender<T> {
     where
         D: Deserializer<'a>,
     {
-        d.deserialize_newtype_struct("MySender", MySenderVisitor { marker: PhantomData })
+        d.deserialize_newtype_struct(
+            "MySender",
+            MySenderVisitor {
+                marker: PhantomData,
+            },
+        )
     }
 }
 
@@ -89,10 +129,26 @@ mod single_process_channel_tests {
 
     use crate::MySender;
 
+
+    // This test works / does not show signs of UB
+    #[test]
+    fn serialize_roundtrip_bincode2() {
+        let generic_sender = MySender {
+            inner: Arc::new(42),
+        };
+        let config = bincode2::config::legacy();
+        let data = bincode2::serde::encode_to_vec(&generic_sender, config.clone()).unwrap();
+        eprintln!("Serialized: {data:?} - len: {}", data.len());
+
+        let (reconstructed, _len): (MySender<u64>, _) =
+            bincode2::serde::decode_from_slice(&data, config).unwrap();
+        reconstructed.send(42).unwrap();
+    }
+
     #[test]
     fn serialize_roundtrip_bincode() {
         let generic_sender: MySender<u64> = MySender {
-           inner: Arc::new(42_u64),
+            inner: Arc::new(42_u64),
         };
         let mut data = Vec::with_capacity(1024);
         bincode::serialize_into(&mut data, &generic_sender).expect("Serialization failed");
@@ -103,18 +159,4 @@ mod single_process_channel_tests {
 
         reconstructed.send(42_u64).unwrap();
     }
-
-    // #[test]
-    // fn serialize_roundtrip_bincode2() {
-    //     let generic_sender = MySender {
-    //         inner: Arc::new(42),
-    //     };
-    //     let generic_sender = GenericSenderVariants::Crossbeam(generic_sender);
-    //     let config = bincode::config::standard().with_fixed_int_encoding();
-    //     let data = bincode::serde::encode_to_vec(&generic_sender, config.clone()).unwrap();
-    //     eprintln!("Serialized: {data:?} - len: {}", data.len());
-    //
-    //     let (reconstructed, _len): (GenericSender<u64>, _) = bincode::serde::decode_from_slice(&data, config).unwrap();
-    //     reconstructed.send(42).unwrap();
-    // }
 }
