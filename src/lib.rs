@@ -25,7 +25,6 @@ where
     T: Serialize,
 {
     fn send(&self, value: T) -> Result<(), ()> {
-        println!("Sending ....");
         black_box(value);
         Ok(())
     }
@@ -77,7 +76,10 @@ impl<'de, T: Serialize + Deserialize<'de>> serde::de::Visitor<'de> for MySenderV
         } else if !is_aligned {
             // Result: "addr 103791B10 is not aligned to 8. is_aligned: true"
             // The above line is only possible if we have UB (and the condition check is optimized away).
-            let msg = format!("addr {addr:X} is not aligned to {}. is_aligned: {is_aligned}", align_of::<Self::Value>());
+            let msg = format!(
+                "addr {addr:X} is not aligned to {}. is_aligned: {is_aligned}",
+                align_of::<Self::Value>()
+            );
             return Err(D::Error::custom(msg));
         }
         let ptr: *mut Self::Value = ptr::with_exposed_provenance_mut(addr);
@@ -129,7 +131,6 @@ mod single_process_channel_tests {
 
     use crate::MySender;
 
-
     // This test works / does not show signs of UB
     #[test]
     fn serialize_roundtrip_bincode2() {
@@ -145,6 +146,7 @@ mod single_process_channel_tests {
         reconstructed.send(42).unwrap();
     }
 
+    // This test case manifests UB
     #[test]
     fn serialize_roundtrip_bincode() {
         let generic_sender: MySender<u64> = MySender {
